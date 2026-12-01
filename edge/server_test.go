@@ -1,0 +1,197 @@
+package main
+
+import (
+	"bytes"
+	"edge/cache"
+	"image"
+	"image/color"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func newTestServer(originURL string, ttl, stale time.Duration) *Server {
+	c := cache.NewCache(10*1024*1024, ttl, stale)
+	mux := http.NewServeMux()
+	s := &Server{
+		cache: c,
+		config: Config{
+			OriginURL:     originURL,
+			CacheSize:     10 * 1024 * 1024,
+			CacheTTL:      ttl,
+			StaleDuration: stale,
+		},
+		mux: mux,
+	}
+	s.routes()
+	return s
+}
+
+func makeTestPNGBytes(w, h int) []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, color.NRGBA{R: 120, G: 200, B: 80, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func TestHandleGetFile_RangeAndTracing(t *testing.T) {
+	payload := []byte("abcdefghijklmnopqrstuvwxyz")
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Trace-ID") == "" {
+			t.Error("expected X-Trace-ID forwarded to origin")
+		}
+		w.Header().Set("X-Origin-Timing", "12.5ms")
+		_, _ = w.Write(payload)
+	}))
+	defer originSrv.Close()
+
+	srv := newTestServer(originSrv.URL, 5*time.Second, 5*time.Second)
+
+	// 1. Cold miss with Range request
+	req := httptest.NewRequest(http.MethodGet, "/file/sample.bin", nil)
+	req.Header.Set("Range", "bytes=0-4")
+	req.Header.Set("X-Trace-ID", "trace-123")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("expected 206, got %d", rec.Code)
+	}
+	if rec.Body.String() != "abcde" {
+		t.Fatalf("expected 'abcde', got %q", rec.Body.String())
+	}
+	if rec.Header().Get("Content-Range") != "bytes 0-4/26" {
+		t.Fatalf("unexpected Content-Range: %q", rec.Header().Get("Content-Range"))
+	}
+	if rec.Header().Get("X-Trace-ID") != "trace-123" {
+		t.Fatalf("expected X-Trace-ID trace-123, got %q", rec.Header().Get("X-Trace-ID"))
+	}
+	if rec.Header().Get("X-Origin-Timing") != "12.5ms" {
+		t.Fatalf("expected X-Origin-Timing 12.5ms, got %q", rec.Header().Get("X-Origin-Timing"))
+	}
+	if rec.Header().Get("X-Edge-Timing") == "" {
+		t.Fatal("expected X-Edge-Timing header")
+	}
+
+	// 2. Subsequent Range request is served as cache HIT
+	req2 := httptest.NewRequest(http.MethodGet, "/file/sample.bin", nil)
+	req2.Header.Set("Range", "bytes=23-")
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, req2)
+
+	if rec2.Code != http.StatusPartialContent {
+		t.Fatalf("expected 206 on cache hit, got %d", rec2.Code)
+	}
+	if rec2.Body.String() != "xyz" {
+		t.Fatalf("expected 'xyz', got %q", rec2.Body.String())
+	}
+	if rec2.Header().Get("X-Cache") != "HIT" {
+		t.Fatalf("expected X-Cache HIT, got %q", rec2.Header().Get("X-Cache"))
+	}
+}
+
+func TestHandleGetFile_ImageOptimization(t *testing.T) {
+	pngBytes := makeTestPNGBytes(200, 100)
+	var originCalls atomic.Int32
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originCalls.Add(1)
+		_, _ = w.Write(pngBytes)
+	}))
+	defer originSrv.Close()
+
+	srv := newTestServer(originSrv.URL, 5*time.Second, 5*time.Second)
+
+	// 1. Optimized request -> MISS, caches both raw and resized variant
+	req := httptest.NewRequest(http.MethodGet, "/file/pic.png?w=50", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if rec.Header().Get("X-Image-Optimized") != "true" {
+		t.Fatalf("expected X-Image-Optimized=true, got %q", rec.Header().Get("X-Image-Optimized"))
+	}
+	img, _, err := image.Decode(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("failed to decode optimized response: %v", err)
+	}
+	if img.Bounds().Dx() != 50 || img.Bounds().Dy() != 25 {
+		t.Fatalf("expected 50x25, got %dx%d", img.Bounds().Dx(), img.Bounds().Dy())
+	}
+
+	// 2. Same optimized request -> HIT from variant cache
+	req2 := httptest.NewRequest(http.MethodGet, "/file/pic.png?w=50", nil)
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, req2)
+	if rec2.Header().Get("X-Cache") != "HIT" || rec2.Header().Get("X-Image-Optimized") != "true" {
+		t.Fatalf("expected HIT + optimized, got cache=%q opt=%q", rec2.Header().Get("X-Cache"), rec2.Header().Get("X-Image-Optimized"))
+	}
+	if originCalls.Load() != 1 {
+		t.Fatalf("expected 1 origin call total, got %d", originCalls.Load())
+	}
+}
+
+func TestHandleGetFile_NegativeCacheAndRevalidationDedup(t *testing.T) {
+	var missingCalls atomic.Int32
+	var staleCalls atomic.Int32
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/origin/does-not-exist.txt" {
+			missingCalls.Add(1)
+			http.NotFound(w, r)
+			return
+		}
+		staleCalls.Add(1)
+		time.Sleep(40 * time.Millisecond)
+		_, _ = w.Write([]byte("refreshed"))
+	}))
+	defer originSrv.Close()
+
+	srv := newTestServer(originSrv.URL, 30*time.Millisecond, 200*time.Millisecond)
+
+	// Negative cache test
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/file/does-not-exist.txt", nil)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404, got %d", rec.Code)
+		}
+	}
+	if missingCalls.Load() != 1 {
+		t.Fatalf("expected negative cache to limit origin 404 calls to 1, got %d", missingCalls.Load())
+	}
+
+	// Stale revalidation deduplication test
+	srv.cache.Set("stale.txt", []byte("initial"))
+	time.Sleep(45 * time.Millisecond) // now in stale window
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/file/stale.txt", nil)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("expected 200 for stale hit, got %d", rec.Code)
+			}
+		}()
+	}
+	wg.Wait()
+	time.Sleep(80 * time.Millisecond) // allow background goroutine to finish
+
+	if staleCalls.Load() != 1 {
+		t.Fatalf("expected deduplicated background revalidation (1 origin call), got %d", staleCalls.Load())
+	}
+}

@@ -1,6 +1,8 @@
 package metrics
 
 import (
+	"sync/atomic"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -49,25 +51,31 @@ var (
 	})
 )
 
-var totalHits float64
-var totalMisses float64
+var totalHits atomic.Uint64
+var totalMisses atomic.Uint64
 
 func RecordHit() {
 	CacheHits.Inc()
-	totalHits++
+	totalHits.Add(1)
 	updateRate()
 }
 
 func RecordMiss() {
 	CacheMisses.Inc()
-	totalMisses++
+	totalMisses.Add(1)
 	updateRate()
 }
 
+func RecordEviction() {
+	Evictions.Inc()
+}
+
 func updateRate() {
-	total := totalHits + totalMisses
+	hits := totalHits.Load()
+	misses := totalMisses.Load()
+	total := hits + misses
 	if total == 0 {
 		return
 	}
-	CacheHitRate.Set(totalHits / total)
+	CacheHitRate.Set(float64(hits) / float64(total))
 }

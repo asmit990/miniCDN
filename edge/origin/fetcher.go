@@ -12,19 +12,30 @@ import (
 
 var group singleflight.Group
 var cb = New(5, 30*time.Second)
+var httpClient = &http.Client{Timeout: 10 * time.Second}
 
-var errNotFound = errors.New("file not found")
+var ErrNotFound = errors.New("file not found")
+
+type fetchResult struct {
+	data         []byte
+	originTiming string
+}
 
 func Fetch(originURL string, key string, version string) ([]byte, error) {
-	var fetchedBytes []byte
-	var notFound bool
+	data, _, err := FetchWithTrace(originURL, key, version, "")
+	return data, err
+}
 
+func FetchWithTrace(originURL string, key string, version string, traceID string) ([]byte, string, error) {
 	fetchKey := key
 	if version != "" {
 		fetchKey = fmt.Sprintf("%s?v=%s", key, version)
 	}
 
 	result, err, _ := group.Do(fetchKey, func() (interface{}, error) {
+		var fetchedBytes []byte
+		var notFound bool
+		var originTiming string
 
 		cbErr := cb.Call(func() error {
 			url := fmt.Sprintf("%s/origin/%s", originURL, key)
@@ -32,13 +43,23 @@ func Fetch(originURL string, key string, version string) ([]byte, error) {
 				url = fmt.Sprintf("%s/origin/%s?v=%s", originURL, key, version)
 			}
 
-			resp, err := http.Get(url)
+			req, err := http.NewRequest(http.MethodGet, url, nil)
+			if err != nil {
+				return err
+			}
+			if traceID != "" {
+				req.Header.Set("X-Trace-ID", traceID)
+			}
+
+			resp, err := httpClient.Do(req)
 			if err != nil {
 				return err
 			}
 			defer resp.Body.Close()
 
-			if resp.StatusCode == 404 {
+			originTiming = resp.Header.Get("X-Origin-Timing")
+
+			if resp.StatusCode == http.StatusNotFound {
 				notFound = true
 				return nil
 			}
@@ -66,17 +87,21 @@ func Fetch(originURL string, key string, version string) ([]byte, error) {
 
 		if notFound {
 			if version != "" {
-				return nil, fmt.Errorf("file not found: %s (version %s)", key, version)
+				return nil, fmt.Errorf("%w: %s (version %s)", ErrNotFound, key, version)
 			}
-			return nil, fmt.Errorf("file not found: %s", key)
+			return nil, fmt.Errorf("%w: %s", ErrNotFound, key)
 		}
 
-		return fetchedBytes, nil
+		return fetchResult{
+			data:         fetchedBytes,
+			originTiming: originTiming,
+		}, nil
 	})
 
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
-	return result.([]byte), nil
+	res := result.(fetchResult)
+	return res.data, res.originTiming, nil
 }

@@ -1,6 +1,7 @@
 import express, { Request, Response, NextFunction } from "express"
 import config from "./config"
 import { initBucket } from "./storage/minio"
+import { originTracingMiddleware } from "./middleware/tracing"
 import uploadRouter from "./routes/upload"
 import fetchRouter from "./routes/fetch"
 import deleteRouter from "./routes/delete"
@@ -24,6 +25,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   next()
 })
 
+app.use(originTracingMiddleware)
 app.use(express.json())
 
 app.use(uploadRouter)

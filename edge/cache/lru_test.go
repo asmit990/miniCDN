@@ -154,3 +154,49 @@ func TestUpdateRefreshesTTL(t *testing.T) {
 	}
 }
 
+func TestDeletePurgesImageVariantsButPreservesVersions(t *testing.T) {
+	c := NewCache(4096, 5*time.Second)
+	c.Set("cat.png", []byte("orig"))
+	c.Set("cat.png|w=400", []byte("resized"))
+	c.Set("cat.png?v=1", []byte("v1"))
+	c.Set("cat.png?v=1|w=400", []byte("v1-resized"))
+
+	c.Delete("cat.png")
+
+	if _, _, ok := c.Get("cat.png"); ok {
+		t.Fatal("cat.png should be deleted")
+	}
+	if _, _, ok := c.Get("cat.png|w=400"); ok {
+		t.Fatal("cat.png|w=400 should be deleted on purge")
+	}
+	if _, _, ok := c.Get("cat.png?v=1"); !ok {
+		t.Fatal("cat.png?v=1 should remain cached")
+	}
+	if _, _, ok := c.Get("cat.png?v=1|w=400"); !ok {
+		t.Fatal("cat.png?v=1|w=400 should remain cached")
+	}
+}
+
+func TestNegativeCacheAndEvictionCallback(t *testing.T) {
+	evictions := 0
+	c := NewCache(10, 5*time.Second)
+	c.SetOnEvict(func() { evictions++ })
+
+	c.Set("a", []byte("12345"))
+	c.Set("b", []byte("12345"))
+	c.Set("c", []byte("12345"))
+	if evictions != 1 {
+		t.Fatalf("expected 1 eviction callback, got %d", evictions)
+	}
+
+	c.SetNotFound("missing.png", 50*time.Millisecond)
+	if !c.IsNotFound("missing.png") {
+		t.Fatal("expected missing.png to be negatively cached")
+	}
+	c.Delete("missing.png")
+	if c.IsNotFound("missing.png") {
+		t.Fatal("expected Delete to clear negative cache entry")
+	}
+}
+
+

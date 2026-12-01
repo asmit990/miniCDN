@@ -1,11 +1,14 @@
 import express, { Request, Response, NextFunction } from "express"
 import config from "./config"
+import { tracingMiddleware } from "./tracing"
 import { rateLimiter } from "./ratelimiter"
 import { startHealthCheck, stopHealthCheck } from "./healthcheck"
 import { proxyRequest } from "./proxy"
 
 const app = express()
 let isShuttingDown = false
+
+app.use(tracingMiddleware)
 
 app.get("/health", (req, res) => {
   if (isShuttingDown) {
