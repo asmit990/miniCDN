@@ -9,11 +9,13 @@ import (
 type Config struct {
 	Port          string
 	CacheSize     int64
+	L2CacheDir    string
+	L2CacheSize   int64
 	OriginURL     string
 	RedisURL      string
 	CacheTTL      time.Duration
 	StaleDuration time.Duration
-	SigningSecret  string
+	SigningSecret string
 }
 
 func DefaultConfig() Config {
@@ -46,15 +48,36 @@ func DefaultConfig() Config {
 		}
 	}
 
+	cacheSizeMB := int64(500)
+	if v := os.Getenv("CACHE_SIZE_MB"); v != "" {
+		if s, err := strconv.ParseInt(v, 10, 64); err == nil && s > 0 {
+			cacheSizeMB = s
+		}
+	}
+
+	l2Dir, l2Set := os.LookupEnv("L2_CACHE_DIR")
+	if !l2Set {
+		l2Dir = "/tmp/mini-cdn-l2"
+	}
+
+	l2SizeMB := int64(2048) // 2 GiB default L2 SSD tier
+	if v := os.Getenv("L2_CACHE_SIZE_MB"); v != "" {
+		if s, err := strconv.ParseInt(v, 10, 64); err == nil && s >= 0 {
+			l2SizeMB = s
+		}
+	}
+
 	signingSecret := os.Getenv("CDN_SIGNING_SECRET")
 
 	return Config{
 		Port:          port,
-		CacheSize:     500 * 1024 * 1024,
+		CacheSize:     cacheSizeMB * 1024 * 1024,
+		L2CacheDir:    l2Dir,
+		L2CacheSize:   l2SizeMB * 1024 * 1024,
 		OriginURL:     originURL,
 		RedisURL:      redisURL,
 		CacheTTL:      time.Duration(ttlSeconds) * time.Second,
 		StaleDuration: time.Duration(staleSeconds) * time.Second,
-		SigningSecret:  signingSecret,
+		SigningSecret: signingSecret,
 	}
 }

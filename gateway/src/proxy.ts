@@ -82,6 +82,7 @@ function getFallbackRegion(region: string, skip: number): string | null {
 const PASSTHROUGH_HEADERS: Array<[string, string]> = [
   ["x-version", "X-Version"],
   ["etag", "ETag"],
+  ["x-cache-tier", "X-Cache-Tier"],
   ["content-range", "Content-Range"],
   ["accept-ranges", "Accept-Ranges"],
   ["x-image-optimized", "X-Image-Optimized"],

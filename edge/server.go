@@ -32,6 +32,16 @@ type Server struct {
 func NewServer(cfg Config) *Server {
 	c := cache.NewCache(cfg.CacheSize, cfg.CacheTTL, cfg.StaleDuration)
 	c.SetOnEvict(metrics.RecordEviction)
+
+	if cfg.L2CacheDir != "" && cfg.L2CacheSize > 0 {
+		if disk, err := cache.NewDiskCache(cfg.L2CacheDir, cfg.L2CacheSize, cfg.CacheTTL, cfg.StaleDuration); err == nil {
+			c.SetL2(disk)
+			log.Printf("L2 disk cache enabled at %s (max %d MB)", cfg.L2CacheDir, cfg.L2CacheSize/(1024*1024))
+		} else {
+			log.Printf("L2 disk cache disabled (init failed: %v)", err)
+		}
+	}
+
 	invalidation.StartSubscriber(cfg.RedisURL, c)
 
 	var v *signing.Validator
@@ -116,6 +126,13 @@ func (s *Server) revalidateAsync(rawKey, version, cacheKey, variantKey string, i
 	}()
 }
 
+func (s *Server) updateCacheMetrics() {
+	metrics.CacheSizeBytes.Set(float64(s.cache.Used()))
+	if l2 := s.cache.L2(); l2 != nil {
+		metrics.L2CacheSizeBytes.Set(float64(l2.Used()))
+	}
+}
+
 func (s *Server) serveCachedItem(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -124,6 +141,7 @@ func (s *Server) serveCachedItem(
 	data []byte,
 	etag string,
 	state cache.ItemState,
+	tier cache.CacheTier,
 	rawKey, version, cacheKey, variantKey string,
 	imgParams *imaging.Params,
 	traceID string,
@@ -133,12 +151,18 @@ func (s *Server) serveCachedItem(
 	status := "HIT"
 	if state == cache.StateStale {
 		status = "STALE"
-		log.Printf("STALE %s | traceID=%s (triggering deduplicated background revalidation)", cacheKey, traceID)
+		log.Printf("STALE %s [%s] | traceID=%s (triggering deduplicated background revalidation)", cacheKey, tier, traceID)
 		w.Header().Set("X-Cache", "STALE")
 		s.revalidateAsync(rawKey, version, cacheKey, variantKey, imgParams, traceID)
 	} else {
-		log.Printf("HIT  %s | traceID=%s", cacheKey, traceID)
+		log.Printf("HIT  %s [%s] | traceID=%s", cacheKey, tier, traceID)
 		w.Header().Set("X-Cache", "HIT")
+	}
+	if tier != cache.TierNone {
+		w.Header().Set("X-Cache-Tier", string(tier))
+	}
+	if tier == cache.TierL2 {
+		metrics.RecordL2Hit()
 	}
 
 	if optimized {
@@ -146,7 +170,7 @@ func (s *Server) serveCachedItem(
 	}
 
 	metrics.RecordHit()
-	metrics.CacheSizeBytes.Set(float64(s.cache.Used()))
+	s.updateCacheMetrics()
 	setCacheHeaders(w, version, etag, state == cache.StateStale)
 	s.finalizeTraceHeaders(w, span, start, status, "")
 
@@ -222,21 +246,22 @@ func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
 	acceptsGzip := strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
 
 	if isOptimized {
-		if optData, optETag, optState := s.cache.GetWithStale(variantKey); optState != cache.StateMiss {
-			s.serveCachedItem(w, r, span, start, optData, optETag, optState,
+		if optData, optETag, optState, optTier := s.cache.GetWithTier(variantKey); optState != cache.StateMiss {
+			s.serveCachedItem(w, r, span, start, optData, optETag, optState, optTier,
 				rawKey, version, cacheKey, variantKey, imgParams, traceID, acceptsGzip, true)
 			return
 		}
 	}
 
-	if rawData, rawETag, rawState := s.cache.GetWithStale(cacheKey); rawState != cache.StateMiss {
+	if rawData, rawETag, rawState, rawTier := s.cache.GetWithTier(cacheKey); rawState != cache.StateMiss {
 		if isOptimized && imaging.IsImage(http.DetectContentType(rawData)) {
 			if optData, optCT, err := imaging.Optimize(rawData, imgParams); err == nil {
 				s.cache.Set(variantKey, optData)
 				_, optETag, _ := s.cache.Get(variantKey)
 				metrics.RecordMiss()
-				metrics.CacheSizeBytes.Set(float64(s.cache.Used()))
+				s.updateCacheMetrics()
 				w.Header().Set("X-Cache", "MISS")
+				w.Header().Set("X-Cache-Tier", string(rawTier))
 				w.Header().Set("X-Image-Optimized", "true")
 				setCacheHeaders(w, version, optETag, false)
 				s.finalizeTraceHeaders(w, span, start, "MISS", "")
@@ -247,7 +272,7 @@ func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		s.serveCachedItem(w, r, span, start, rawData, rawETag, rawState,
+		s.serveCachedItem(w, r, span, start, rawData, rawETag, rawState, rawTier,
 			rawKey, version, cacheKey, "", nil, traceID, acceptsGzip, false)
 		return
 	}
@@ -301,10 +326,11 @@ func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	metrics.CacheSizeBytes.Set(float64(s.cache.Used()))
+	s.updateCacheMetrics()
 	_, etag, _ := s.cache.Get(serveKey)
 
 	w.Header().Set("X-Cache", "MISS")
+	w.Header().Set("X-Cache-Tier", "ORIGIN")
 	setCacheHeaders(w, version, etag, false)
 	s.finalizeTraceHeaders(w, span, start, "MISS", originTiming)
 

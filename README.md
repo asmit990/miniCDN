@@ -79,27 +79,30 @@ A distributed Content Delivery Network built from scratch — no CDN libraries, 
     end
 
     subgraph GatewayLayer["API Gateway (TypeScript / Express)"]
-        GW["API Gateway :8080<br/>• GeoIP Routing<br/>• Request Tracing (X-Request-ID)"]
+        GW["API Gateway :8080<br/>• GeoIP Routing<br/>• Distributed Tracing (X-Trace-ID)<br/>• Rate Limiting & Failover<br/>• Graceful Shutdown"]
     end
 
     subgraph EdgeLayer["Edge PoP Layer (Go)"]
         subgraph EdgeMumbai["Edge Mumbai :8081"]
-            EM_LRU["LRU Cache + TTL"]
+            EM_LRU["LRU Cache + TTL + 404 Neg Cache"]
+            EM_IMG["Image Optimizer (?w,h,q,fmt)"]
+            EM_RNG["HTTP Range (206 Partial)"]
+            EM_SIGN["Signed URL Validator (HMAC)"]
             EM_ETag["ETag & 304 Validation"]
             EM_CB["Circuit Breaker"]
-            EM_SF["Singleflight (Dedup)"]
+            EM_SF["Singleflight & Reval Dedup"]
             EM_GZIP["Gzip Compression"]
             EM_Warm["Cache Warmer"]
         end
 
         subgraph EdgeLondon["Edge London :8082"]
-            EL_LRU["LRU Cache + TTL"]
+            EL_LRU["LRU Cache + TTL + Variants"]
             EL_CB["Circuit Breaker"]
             EL_Warm["Cache Warmer"]
         end
 
         subgraph EdgeNYC["Edge NYC :8083"]
-            EN_LRU["LRU Cache + TTL"]
+            EN_LRU["LRU Cache + TTL + Variants"]
             EN_CB["Circuit Breaker"]
             EN_Warm["Cache Warmer"]
         end
@@ -108,7 +111,8 @@ A distributed Content Delivery Network built from scratch — no CDN libraries, 
     subgraph OriginLayer["Origin Server (TypeScript / Node.js) :3000"]
         API_Fetch["GET /origin/:file(?v=n)"]
         API_Upload["POST /upload"]
-        API_Admin["GET /admin/files<br/>GET /admin/versions/:file"]
+        API_Sign["POST /admin/sign"]
+        API_Admin["GET /admin/files<br/>GET /admin/versions/:file<br/>POST /admin/rollback/:file"]
         VerModule["Versioning Module"]
         PurgePub["Purge Publisher"]
     end
@@ -356,18 +360,24 @@ sequenceDiagram
 
 ## Features
 
-- **Hand-rolled LRU Cache** — HashMap + Doubly Linked List, every operation O(1)
-- **Stale-While-Revalidate (RFC 5861)** — Serves stale content in 0ms while asynchronously refreshing fresh content from Origin in the background
+- **Hand-rolled LRU Cache** — HashMap + Doubly Linked List, every operation O(1), with byte-capacity eviction tracking
+- **Stale-While-Revalidate (RFC 5861)** — Serves stale content immediately while asynchronously refreshing fresh content from Origin in the background
+- **Revalidation Deduplication & Negative Caching** — Deduplicates concurrent `StateStale` background refreshes and caches `404` responses (`15s` TTL, cleared on `PURGE`/`DELETE`)
+- **Edge Image Optimization** — On-the-fly bilinear resizing and format conversion via `?w=`, `?h=`, `?q=`, `?fmt=jpeg|png|webp` (pure-Go fallback to JPEG for WebP) with isolated variant caching and purge support
+- **HTTP Range Requests (`206 Partial Content`)** — Supports `Range: bytes=start-end`, `bytes=start-`, and `bytes=-suffix` with `Accept-Ranges: bytes`, `Content-Range`, and `416` handling
+- **Signed URLs (HMAC-SHA256)** — Time-limited signed URL generation (`POST /admin/sign`) and edge token/expiry verification via `CDN_SIGNING_SECRET`
+- **Distributed Request Tracing** — Propagates `X-Trace-ID` across Gateway $\to$ Edge $\to$ Origin and returns `X-Gateway-Timing`, `X-Edge-Timing`, `X-Origin-Timing`, `X-Edge-Status`, and `X-Trace-Timing`
 - **Instant Version Rollback** — `/admin/rollback/:file?v=N` rolls back active assets to any snapshot and invalidates all edge nodes in ~5ms
 - **3 Edge Nodes** — Mumbai, London, NYC with shared-nothing architecture
-- **Singleflight** — Collapses concurrent cache misses and background revalidations into exactly 1 origin request
+- **Singleflight** — Collapses concurrent cache misses into exactly 1 origin request
 - **Circuit Breaker** — Trips Open on upstream origin failures to prevent cascading latency spikes
 - **ETag & 304 Not Modified** — Automatic MD5 ETag hashing and conditional validation for client-side bandwidth savings
 - **Gzip Compression** — Dynamic compression for text, JSON, HTML, CSS, JS, and SVG payloads
-- **Cache Invalidation** — Redis Pub/Sub PURGE & DELETE events, ~5ms propagation to all edges
+- **Cache Invalidation** — Redis Pub/Sub `PURGE` & `DELETE` events, ~5ms propagation to all edges (evicts unversioned image variants while preserving `?v=N` snapshots)
 - **Health Checks & Failover** — Gateway polls every 5s, auto-failover across fallback chain (`IN` $\to$ `GB` $\to$ `US`)
+- **Graceful Shutdown** — Handles `SIGTERM`/`SIGINT` across Edge, Gateway, and Origin with `503` drain responses and in-flight connection draining
 - **Fault Tolerance** — Edge dies? Rerouted. Redis dies? Cache still works. Origin dies? Cached files still served.
-- **Prometheus Metrics** — Hit rate, P95/P99 latency, evictions, active connections, memory per edge
+- **Prometheus Metrics** — Thread-safe hit rate, P95/P99 latency, evictions, active connections, memory per edge
 - **Rate Limiting** — Configurable sliding-window rate limiting per IP at the gateway level
 
 ---
@@ -376,46 +386,69 @@ sequenceDiagram
 
 ```
 mini-cdn/
-├── gateway/                  # TypeScript — routing, health checks, proxy
+├── gateway/                  # TypeScript — routing, tracing, health checks, proxy
 │   └── src/
-│       ├── index.ts
+│       ├── index.ts          # Express entrypoint + graceful shutdown
 │       ├── router.ts         # GeoIP logic, edge selection
 │       ├── healthcheck.ts    # polls /health every 5s
-│       ├── ratelimiter.ts
-│       ├── proxy.ts          # forwards request to edge
+│       ├── ratelimiter.ts    # Redis sliding-window rate limiter
+│       ├── tracing.ts        # X-Trace-ID & X-Gateway-Timing middleware
+│       ├── proxy.ts          # forwards requests, Range/304/416, trace headers
 │       └── config.ts
 │
-├── origin/                   # TypeScript — uploads, MinIO, Redis publish
+├── origin/                   # TypeScript — uploads, versioning, MinIO, Redis publish
 │   └── src/
-│       ├── index.ts
+│       ├── index.ts          # Express entrypoint + graceful shutdown
+│       ├── middleware/
+│       │   └── tracing.ts    # X-Origin-Timing & X-Trace-ID middleware
 │       ├── routes/
 │       │   ├── upload.ts     # POST /upload
 │       │   ├── fetch.ts      # GET /origin/:file
-│       │   └── delete.ts     # DELETE /file/:id
+│       │   ├── delete.ts     # DELETE /file/:id
+│       │   ├── admin.ts      # /admin/files, /admin/versions, /admin/rollback
+│       │   └── sign.ts       # POST /admin/sign (HMAC-SHA256 URL signer)
+│       ├── versioning/
+│       │   └── versions.ts   # Redis version list management
 │       ├── storage/
 │       │   └── minio.ts      # MinIO client
 │       └── invalidation/
-│           └── publisher.ts  # Redis PURGE publish
+│           └── publisher.ts  # Redis PURGE/DELETE publish
 │
-├── edge/                     # Go — LRU cache, singleflight, Redis subscribe
-│   ├── main.go
-│   ├── server.go             # HTTP handlers
+├── edge/                     # Go — LRU cache, imaging, range, singleflight, Redis subscribe
+│   ├── main.go               # HTTP server + graceful shutdown (SIGTERM/SIGINT)
+│   ├── server.go             # HTTP handlers, SWR, revalidation dedup, image opt
+│   ├── server_test.go        # Handler tests (range, tracing, image opt, 404 cache, dedup)
+│   ├── range.go              # HTTP Range parser & 206/416 response writer
+│   ├── range_test.go
+│   ├── compression.go        # Dynamic Gzip compression
+│   ├── config.go
 │   ├── cache/
-│   │   ├── lru.go            # LRU core (HashMap + DLL)
-│   │   ├── node.go           # Node struct
+│   │   ├── lru.go            # LRU core (HashMap + DLL), negative cache, variant purge
+│   │   ├── node.go           # Node struct + MD5 ETag
 │   │   └── lru_test.go
+│   ├── imaging/
+│   │   ├── optimizer.go      # Bilinear resize & JPEG/PNG/GIF encoding
+│   │   └── optimizer_test.go
+│   ├── signing/
+│   │   └── validator.go      # HMAC-SHA256 signed URL validator
+│   ├── tracing/
+│   │   └── tracer.go         # Span & timing tracker
 │   ├── origin/
-│   │   └── fetcher.go        # singleflight fetch
+│   │   ├── fetcher.go        # singleflight + circuit breaker + trace forwarding
+│   │   ├── fetcher_test.go
+│   │   ├── circuit_breaker.go
+│   │   └── circuit_breaker_test.go
 │   ├── invalidation/
-│   │   └── subscriber.go     # Redis PURGE listener
+│   │   └── subscriber.go     # Redis PURGE/DELETE listener
+│   ├── warmup/
+│   │   └── warmer.go         # Startup cache warmer
 │   └── metrics/
-│       └── prometheus.go     # counters, gauges, histograms
+│       └── prometheus.go     # atomic hit/miss counters, gauges, histograms
 │
-├── dashboard/                # React — live metrics dashboard
 ├── config/
 │   ├── prometheus.yml        # scrape config
 │   └── regions.yml           # region → edge mapping
-├── scripts/                  # test scripts
+├── scripts/                  # integration & k6 load test scripts
 └── docker-compose.yml
 ```
 
@@ -426,7 +459,7 @@ mini-cdn/
 ### Prerequisites
 
 - Docker + Docker Compose
-- Go 1.21+
+- Go 1.24+
 - Node.js 20+
 
 ### Run Everything
@@ -476,6 +509,38 @@ curl -H "X-Region: US" http://localhost:8080/file/cat.png
 
 # Fetch historical version 1 (immutable CDN caching)
 curl -H "X-Region: IN" http://localhost:8080/file/cat.png?v=1
+
+# Resize and re-encode image at the edge (cached separately per variant)
+curl -i "http://localhost:8080/file/cat.png?w=400&h=300&q=85&fmt=jpeg"
+# Header: X-Image-Optimized: true
+
+# Fetch partial byte range (video/audio seeking, 206 Partial Content)
+curl -i -H "Range: bytes=0-1023" http://localhost:8080/file/video.mp4
+# Status: 206 Partial Content, Header: Content-Range: bytes 0-1023/...
+```
+
+### Generate & use a Signed URL
+```bash
+# 1. Generate a time-limited HMAC-SHA256 signed URL on origin
+curl -X POST http://localhost:3000/admin/sign \
+  -H "Content-Type: application/json" \
+  -d '{"path": "cat.png", "expiresIn": 3600}'
+
+# response
+# { "url": "/file/cat.png?expires=1795156735&token=...", "expires": 1795156735 }
+
+# 2. Fetch via gateway (validated at the edge; invalid/expired tokens return 403)
+curl -i "http://localhost:8080/file/cat.png?expires=1795156735&token=..."
+# Headers: X-Signed: true, X-Signed-Expires: 1795156735
+```
+
+### Inspect distributed tracing headers
+```bash
+curl -i -H "X-Trace-ID: demo-trace-001" http://localhost:8080/file/cat.png
+# Headers:
+#   X-Trace-ID: demo-trace-001
+#   X-Edge-Status: MISS
+#   X-Trace-Timing: gateway=12ms, edge=10.45ms, origin=8.2ms
 ```
 
 ### Rollback to previous version
@@ -531,12 +596,13 @@ cdn_evictions_total 3
 ### 1. Unit Tests (Go)
 ```bash
 cd edge
-go test -v ./...
+go test -race -v ./...
 ```
 Tests:
-- **`cache`**: LRU order, capacity evictions, TTL expirations, prefix purging, `stale-while-revalidate` state transitions (`StateFresh` $\to$ `StateStale` $\to$ `StateMiss`).
-- **`origin`**: Circuit breaker state machine (Closed $\to$ Open $\to$ HalfOpen), failure threshold trips, origin HTTP fetcher with versions.
-- **`compression`**: Dynamic MIME-type compressibility checks and Gzip decompression integrity.
+- **`edge` (`server_test.go`, `range_test.go`)**: HTTP Range parsing (`206`/`416`), distributed trace forwarding (`X-Trace-ID`, `X-Edge-Timing`, `X-Origin-Timing`), edge image optimization caching, 404 negative caching, and concurrent stale revalidation deduplication.
+- **`cache`**: LRU order, capacity evictions & callbacks, TTL expirations, prefix/variant purging with version isolation, negative cache entries, and `stale-while-revalidate` state transitions (`StateFresh` $\to$ `StateStale` $\to$ `StateMiss`).
+- **`imaging`**: Query param parsing, MIME type detection, deterministic variant cache keys, bilinear image resizing, and JPEG/WebP-fallback format encoding.
+- **`origin`**: Circuit breaker state machine (Closed $\to$ Open $\to$ HalfOpen), failure threshold trips, and origin HTTP fetcher with versioning.
 
 ### 2. End-to-End Integration Tests
 Run the entire cluster and execute the complete test suite:
@@ -571,12 +637,13 @@ docker compose up -d
 ## What This Demonstrates
 
 - LRU Cache from scratch (not just "used Redis")
-- Concurrency in Go (goroutines, mutexes, singleflight)
-- Distributed systems thinking (fault tolerance, eventual consistency)
-- Event-driven architecture (pub/sub invalidation)
-- Observability (Prometheus metrics, live dashboard)
+- Concurrency in Go (goroutines, mutexes, atomics, singleflight, revalidation dedup)
+- Distributed systems thinking (fault tolerance, eventual consistency, graceful shutdown)
+- Event-driven architecture (pub/sub invalidation across PoPs)
+- Edge compute capabilities (on-the-fly image optimization, HMAC signed URLs, 206 byte-range serving)
+- Observability & tracing (Prometheus metrics, end-to-end `X-Trace-ID` & per-hop timing)
 - Infrastructure design (stateless compute, stateful storage)
-- Networking (HTTP proxying, WebSocket, streaming)
+- Networking (HTTP proxying, conditional caching, compression)
 
 ---
 

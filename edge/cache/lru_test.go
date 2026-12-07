@@ -1,6 +1,8 @@
 package cache
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -196,6 +198,120 @@ func TestNegativeCacheAndEvictionCallback(t *testing.T) {
 	c.Delete("missing.png")
 	if c.IsNotFound("missing.png") {
 		t.Fatal("expected Delete to clear negative cache entry")
+	}
+}
+
+func TestShardedCache_ConcurrentAndVariants(t *testing.T) {
+	c := NewShardedCache(16, 1024*1024, 5*time.Second)
+	if len(c.shards) != 16 {
+		t.Fatalf("expected 16 shards, got %d", len(c.shards))
+	}
+
+	// Ensure variants & versions of the same asset land on the same shard and purge cleanly
+	c.Set("hero.png", []byte("orig"))
+	c.Set("hero.png|w=400", []byte("w400"))
+	c.Set("hero.png?v=1", []byte("v1"))
+	c.Set("hero.png?v=1|w=400", []byte("v1-w400"))
+
+	c.Delete("hero.png")
+	if _, _, ok := c.Get("hero.png"); ok {
+		t.Fatal("hero.png should be deleted")
+	}
+	if _, _, ok := c.Get("hero.png|w=400"); ok {
+		t.Fatal("hero.png|w=400 should be deleted")
+	}
+	if _, _, ok := c.Get("hero.png?v=1"); !ok {
+		t.Fatal("hero.png?v=1 should remain cached")
+	}
+
+	c.DeleteWithPrefix("hero.png")
+	if _, _, ok := c.Get("hero.png?v=1"); ok {
+		t.Fatal("hero.png?v=1 should be deleted by DeleteWithPrefix")
+	}
+	if _, _, ok := c.Get("hero.png?v=1|w=400"); ok {
+		t.Fatal("hero.png?v=1|w=400 should be deleted by DeleteWithPrefix")
+	}
+
+	// Concurrent stress test across shards
+	var wg sync.WaitGroup
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				k := fmt.Sprintf("asset-%d.png", (id+j)%20)
+				c.Set(k, []byte("payload-bytes"))
+				c.Set(k+"|w=200", []byte("opt-bytes"))
+				c.Get(k)
+				c.Used()
+				c.Len()
+				if j%10 == 0 {
+					c.Delete(k)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestZeroAndOversizedCapacity(t *testing.T) {
+	c := NewCache(10, 5*time.Second)
+	c.Set("huge.bin", make([]byte, 100))
+	if c.Len() != 0 || c.Used() != 0 {
+		t.Fatalf("oversized item should not be cached, len=%d used=%d", c.Len(), c.Used())
+	}
+
+	zero := NewCache(0, 5*time.Second)
+	zero.Set("a.txt", []byte("hi"))
+	if zero.Len() != 0 {
+		t.Fatalf("zero-capacity cache should remain empty, len=%d", zero.Len())
+	}
+}
+
+func TestTieredL1L2Cache_SpillPromoteAndInvalidation(t *testing.T) {
+	l2Dir := t.TempDir()
+	l2, err := NewDiskCache(l2Dir, 1024, 5*time.Second, 5*time.Second)
+	if err != nil {
+		t.Fatalf("NewDiskCache failed: %v", err)
+	}
+
+	// L1 capacity = 10 bytes (single shard), L2 capacity = 1024 bytes
+	c := NewCache(10, 5*time.Second, 5*time.Second)
+	c.SetL2(l2)
+
+	c.Set("a", []byte("12345"))
+	c.Set("b", []byte("67890"))
+	// Adding "c" evicts "a" from L1 RAM -> spills to L2 Disk
+	c.Set("c", []byte("abcde"))
+
+	if c.L2().Len() != 1 {
+		t.Fatalf("expected 1 spilled item in L2, got %d", c.L2().Len())
+	}
+
+	// Reading "a" should hit L2 and promote back into L1 (evicting "b" to L2)
+	val, _, state, tier := c.GetWithTier("a")
+	if state != StateFresh || tier != TierL2 || string(val) != "12345" {
+		t.Fatalf("expected fresh L2 hit '12345', got state=%v tier=%q val=%q", state, tier, string(val))
+	}
+
+	// Next read of "a" should now hit L1 RAM directly
+	_, _, state2, tier2 := c.GetWithTier("a")
+	if state2 != StateFresh || tier2 != TierL1 {
+		t.Fatalf("expected promoted L1 hit, got state=%v tier=%q", state2, tier2)
+	}
+
+	// Delete must purge from both L1 and L2
+	c.Set("a|w=100", []byte("123"))
+	c.Delete("a")
+	if _, _, st, _ := c.GetWithTier("a"); st != StateMiss {
+		t.Fatalf("expected StateMiss for 'a' after Delete, got %v", st)
+	}
+	if _, _, st, _ := c.GetWithTier("a|w=100"); st != StateMiss {
+		t.Fatalf("expected StateMiss for 'a|w=100' after Delete, got %v", st)
+	}
+	c.DeleteWithPrefix("b")
+	if _, _, st, _ := c.GetWithTier("b"); st != StateMiss {
+		t.Fatalf("expected StateMiss for 'b' after DeleteWithPrefix, got %v", st)
 	}
 }
 

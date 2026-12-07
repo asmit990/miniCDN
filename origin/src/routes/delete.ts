@@ -1,5 +1,5 @@
 import { Router, Request, Response } from "express"
-import { deleteObject } from "../storage/minio"
+import { deleteObject, statObject } from "../storage/minio"
 import { publishPurge } from "../invalidation/publisher"
 import {
   getVersions,
@@ -46,8 +46,21 @@ router.delete("/file/:id", async (req: Request, res: Response) => {
     // Full deletion: remove latest + all version snapshots + redis tracking
     const timestamps = await getVersions(Id)
 
+    let existsInStorage = true
+    try {
+      await statObject(Id)
+    } catch {
+      existsInStorage = false
+    }
+
+    if (!existsInStorage && timestamps.length === 0) {
+      return res.status(404).json({ error: "file not found" })
+    }
+
     // Delete latest object
-    await deleteObject(Id)
+    if (existsInStorage) {
+      await deleteObject(Id)
+    }
 
     // Delete all versioned snapshot objects
     await Promise.all(

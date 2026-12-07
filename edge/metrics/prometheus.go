@@ -13,6 +13,11 @@ var (
 		Help: "Total cache hits",
 	})
 
+	L2CacheHits = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "cdn_l2_cache_hits_total",
+		Help: "Total L2 disk cache hits",
+	})
+
 	CacheMisses = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "cdn_cache_misses_total",
 		Help: "Total cache misses",
@@ -25,7 +30,12 @@ var (
 
 	CacheSizeBytes = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "cdn_cache_size_bytes",
-		Help: "Current cache size in bytes",
+		Help: "Current L1 cache size in bytes",
+	})
+
+	L2CacheSizeBytes = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "cdn_l2_cache_size_bytes",
+		Help: "Current L2 disk cache size in bytes",
 	})
 
 	CacheHitRate = promauto.NewGauge(prometheus.GaugeOpts{
@@ -68,6 +78,10 @@ func RecordMiss() {
 
 func RecordEviction() {
 	Evictions.Inc()
+}
+
+func RecordL2Hit() {
+	L2CacheHits.Inc()
 }
 
 func updateRate() {

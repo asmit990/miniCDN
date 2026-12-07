@@ -20,7 +20,7 @@ export async function rateLimiter(
    const forwardedIp = typeof xff === "string" ? xff.split(",")[0].trim() : Array.isArray(xff) ? xff[0] : null
    const ip = forwardedIp || req.ip || (req.socket && req.socket.remoteAddress) || "127.0.0.1"
    const now = Date.now()
-   const key = `ratelimits this ${ip}`
+   const key = `ratelimit:${ip}`
 
 
    try {

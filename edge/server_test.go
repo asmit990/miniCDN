@@ -195,3 +195,61 @@ func TestHandleGetFile_NegativeCacheAndRevalidationDedup(t *testing.T) {
 		t.Fatalf("expected deduplicated background revalidation (1 origin call), got %d", staleCalls.Load())
 	}
 }
+
+func TestHandleGetFile_TieredL1L2Cache(t *testing.T) {
+	var originCalls atomic.Int32
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originCalls.Add(1)
+		switch r.URL.Path {
+		case "/origin/first.bin":
+			_, _ = w.Write([]byte("123456"))
+		case "/origin/second.bin":
+			_, _ = w.Write([]byte("abcdef"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer originSrv.Close()
+
+	l2, err := cache.NewDiskCache(t.TempDir(), 4096, 5*time.Second, 5*time.Second)
+	if err != nil {
+		t.Fatalf("NewDiskCache failed: %v", err)
+	}
+	// Tiny L1 (8 bytes) so second.bin evicts first.bin into L2 disk
+	c := cache.NewCache(8, 5*time.Second, 5*time.Second)
+	c.SetL2(l2)
+	mux := http.NewServeMux()
+	srv := &Server{
+		cache:  c,
+		config: Config{OriginURL: originSrv.URL, CacheSize: 8, CacheTTL: 5 * time.Second, StaleDuration: 5 * time.Second},
+		mux:    mux,
+	}
+	srv.routes()
+
+	// 1. Fetch first.bin -> ORIGIN MISS
+	rec1 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/file/first.bin", nil))
+	if rec1.Header().Get("X-Cache") != "MISS" || rec1.Header().Get("X-Cache-Tier") != "ORIGIN" {
+		t.Fatalf("expected MISS/ORIGIN, got %q/%q", rec1.Header().Get("X-Cache"), rec1.Header().Get("X-Cache-Tier"))
+	}
+
+	// 2. Fetch second.bin -> ORIGIN MISS, evicts first.bin to L2 disk
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/file/second.bin", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec2.Code)
+	}
+
+	// 3. Fetch first.bin again -> HIT from L2 disk (no extra origin call!)
+	rec3 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/file/first.bin", nil))
+	if rec3.Header().Get("X-Cache") != "HIT" || rec3.Header().Get("X-Cache-Tier") != "L2" {
+		t.Fatalf("expected HIT/L2, got %q/%q", rec3.Header().Get("X-Cache"), rec3.Header().Get("X-Cache-Tier"))
+	}
+	if rec3.Body.String() != "123456" {
+		t.Fatalf("unexpected body from L2: %q", rec3.Body.String())
+	}
+	if originCalls.Load() != 2 {
+		t.Fatalf("expected 2 total origin calls, got %d", originCalls.Load())
+	}
+}
