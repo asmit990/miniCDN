@@ -4,13 +4,11 @@
 
 A distributed Content Delivery Network built from scratch — no CDN libraries, no shortcuts.
 
-![Architecture](./assets/architecture.png)
-
 ---
 
 ## What It Does
 
-3 edge nodes (Mumbai, London, NYC) sit behind a TypeScript API Gateway that routes requests by region, runs health checks every 5 seconds, and automatically fails over if a node goes down. Each edge node caches files in RAM using a hand-rolled LRU cache. When files are updated, Redis Pub/Sub invalidates stale cache across all edges in under 5ms.
+3 edge nodes (Mumbai, London, NYC) sit behind a TypeScript API Gateway that routes requests by region, runs health checks every 5 seconds, and automatically fails over if a node goes down. Each edge node uses a hand-rolled **16-shard L1 RAM LRU cache** backed by an **L2 disk spill/promotion cache** (`X-Cache-Tier: L1 | L2 | ORIGIN`). When files are uploaded, rolled back, or deleted, Redis Pub/Sub invalidates stale entries across all edges in under 5ms.
 
 ---
 
@@ -36,8 +34,8 @@ A distributed Content Delivery Network built from scratch — no CDN libraries, 
    |  Mumbai  |      |  London  |      |  NYC     |
    |  :8081   |      |  :8082   |      |  :8083   |
    +----------+      +----------+      +----------+
-   | LRU Cache|      | LRU Cache|      | LRU Cache|
-   | RAM only |      | RAM only |      | RAM only |
+   | L1 Shards|      | L1 Shards|      | L1 Shards|
+   | + L2 Disk|      | + L2 Disk|      | + L2 Disk|
    +----+-----+      +----+-----+      +----+-----+
         |                 |                 |
         +-----------------+-----------------+
@@ -84,7 +82,7 @@ A distributed Content Delivery Network built from scratch — no CDN libraries, 
 
     subgraph EdgeLayer["Edge PoP Layer (Go)"]
         subgraph EdgeMumbai["Edge Mumbai :8081"]
-            EM_LRU["LRU Cache + TTL + 404 Neg Cache"]
+            EM_LRU["16-Shard L1 LRU + L2 Disk<br/>TTL + 404 Neg Cache"]
             EM_IMG["Image Optimizer (?w,h,q,fmt)"]
             EM_RNG["HTTP Range (206 Partial)"]
             EM_SIGN["Signed URL Validator (HMAC)"]
@@ -92,25 +90,26 @@ A distributed Content Delivery Network built from scratch — no CDN libraries, 
             EM_CB["Circuit Breaker"]
             EM_SF["Singleflight & Reval Dedup"]
             EM_GZIP["Gzip Compression"]
-            EM_Warm["Cache Warmer"]
+            EM_Warm["Cache Warmer (pkg)"]
         end
 
         subgraph EdgeLondon["Edge London :8082"]
-            EL_LRU["LRU Cache + TTL + Variants"]
+            EL_LRU["16-Shard L1 LRU + L2 Disk<br/>TTL + Variants"]
             EL_CB["Circuit Breaker"]
-            EL_Warm["Cache Warmer"]
+            EL_GZIP["Gzip Compression"]
         end
 
         subgraph EdgeNYC["Edge NYC :8083"]
-            EN_LRU["LRU Cache + TTL + Variants"]
+            EN_LRU["16-Shard L1 LRU + L2 Disk<br/>TTL + Variants"]
             EN_CB["Circuit Breaker"]
-            EN_Warm["Cache Warmer"]
+            EN_GZIP["Gzip Compression"]
         end
     end
 
     subgraph OriginLayer["Origin Server (TypeScript / Node.js) :3000"]
         API_Fetch["GET /origin/:file(?v=n)"]
         API_Upload["POST /upload"]
+        API_Delete["DELETE /file/:id(?v=n)"]
         API_Sign["POST /admin/sign"]
         API_Admin["GET /admin/files<br/>GET /admin/versions/:file<br/>POST /admin/rollback/:file"]
         VerModule["Versioning Module"]
@@ -175,12 +174,12 @@ sequenceDiagram
     GW->>Edge: Route to nearest PoP (X-Request-ID attached)
 
     alt Cache Fresh (age <= TTL)
-        Edge->>Edge: Check LRU Cache & TTL Expiry
+        Edge->>Edge: Check L1 Sharded LRU (then L2 Disk, promoting to L1)
         alt ETag matches (If-None-Match)
             Edge-->>Client: 304 Not Modified
         else Content fresh
             Edge->>Edge: Gzip Compress (if Accept-Encoding: gzip)
-            Edge-->>Client: 200 OK (X-Cache: HIT)
+            Edge-->>Client: 200 OK (X-Cache: HIT, X-Cache-Tier: L1 | L2)
         end
     else Cache Stale (TTL < age <= TTL + StaleDuration)
         Edge-->>Client: 200 OK (X-Cache: STALE) [Sub-millisecond response]
@@ -210,9 +209,9 @@ sequenceDiagram
                 Origin-->>Edge: 200 OK
             end
 
-            Edge->>Edge: Calculate MD5 ETag + Store in LRU
+            Edge->>Edge: Calculate MD5 ETag + Store in L1 LRU
             Edge->>Edge: Optional Gzip Encoding
-            Edge-->>Client: 200 OK (X-Cache: MISS)
+            Edge-->>Client: 200 OK (X-Cache: MISS, X-Cache-Tier: ORIGIN)
         end
     end
 
@@ -346,28 +345,27 @@ sequenceDiagram
 
 | Layer | Tech | Why |
 |-------|------|-----|
-| API Gateway | TypeScript (Express) | GeoIP routing, health checks, failover |
+| API Gateway | TypeScript (Express) | GeoIP routing, rate limiting, health checks, failover |
 | Edge Nodes | Go | Goroutines, fast HTTP, low memory |
-| LRU Cache | Go (hand-rolled) | O(1) get/set/evict, no external lib |
-| Origin Server | TypeScript (Express) | File uploads, MinIO integration |
+| Tiered Cache | Go (hand-rolled) | 16-shard L1 RAM LRU (O(1)) + L2 Disk spill/promotion |
+| Origin Server | TypeScript (Express) | File uploads, versioning, MinIO integration |
 | Object Storage | MinIO | S3-compatible, runs in Docker |
 | Cache Invalidation | Redis Pub/Sub | Fast, reliable, simple |
 | Metrics | Prometheus | Industry standard |
-| Dashboard | React + Recharts | Live graphs |
 | Containers | Docker Compose | One command startup |
 
 ---
 
 ## Features
 
-- **Hand-rolled LRU Cache** — HashMap + Doubly Linked List, every operation O(1), with byte-capacity eviction tracking
+- **16-Shard L1 RAM + L2 Disk Tiered Cache** — Hand-rolled HashMap + Doubly Linked List LRU partitioned across 16 shards via zero-alloc FNV-1a on the base asset key, with byte-capacity eviction, automatic spill to L2 disk (`SHA-256` filenames + atomic temp-rename writes), automatic L2 $\to$ L1 promotion preserving `createdAt`, and `X-Cache-Tier` (`L1`, `L2`, `ORIGIN`) visibility
 - **Stale-While-Revalidate (RFC 5861)** — Serves stale content immediately while asynchronously refreshing fresh content from Origin in the background
-- **Revalidation Deduplication & Negative Caching** — Deduplicates concurrent `StateStale` background refreshes and caches `404` responses (`15s` TTL, cleared on `PURGE`/`DELETE`)
+- **Revalidation Deduplication & Negative Caching** — Deduplicates concurrent `StateStale` background refreshes (`sync.Map`) and caches `404` responses (`15s` TTL, cleared on `PURGE`/`DELETE`)
 - **Edge Image Optimization** — On-the-fly bilinear resizing and format conversion via `?w=`, `?h=`, `?q=`, `?fmt=jpeg|png|webp` (pure-Go fallback to JPEG for WebP) with isolated variant caching and purge support
 - **HTTP Range Requests (`206 Partial Content`)** — Supports `Range: bytes=start-end`, `bytes=start-`, and `bytes=-suffix` with `Accept-Ranges: bytes`, `Content-Range`, and `416` handling
 - **Signed URLs (HMAC-SHA256)** — Time-limited signed URL generation (`POST /admin/sign`) and edge token/expiry verification via `CDN_SIGNING_SECRET`
 - **Distributed Request Tracing** — Propagates `X-Trace-ID` across Gateway $\to$ Edge $\to$ Origin and returns `X-Gateway-Timing`, `X-Edge-Timing`, `X-Origin-Timing`, `X-Edge-Status`, and `X-Trace-Timing`
-- **Instant Version Rollback** — `/admin/rollback/:file?v=N` rolls back active assets to any snapshot and invalidates all edge nodes in ~5ms
+- **Instant Version Rollback & Deletion** — `/admin/rollback/:file?v=N` restores any historical snapshot, and `DELETE /file/:id(?v=N)` removes individual versions or the entire asset + edge variants via Redis `DELETE` broadcast
 - **3 Edge Nodes** — Mumbai, London, NYC with shared-nothing architecture
 - **Singleflight** — Collapses concurrent cache misses into exactly 1 origin request
 - **Circuit Breaker** — Trips Open on upstream origin failures to prevent cascading latency spikes
@@ -377,8 +375,8 @@ sequenceDiagram
 - **Health Checks & Failover** — Gateway polls every 5s, auto-failover across fallback chain (`IN` $\to$ `GB` $\to$ `US`)
 - **Graceful Shutdown** — Handles `SIGTERM`/`SIGINT` across Edge, Gateway, and Origin with `503` drain responses and in-flight connection draining
 - **Fault Tolerance** — Edge dies? Rerouted. Redis dies? Cache still works. Origin dies? Cached files still served.
-- **Prometheus Metrics** — Thread-safe hit rate, P95/P99 latency, evictions, active connections, memory per edge
-- **Rate Limiting** — Configurable sliding-window rate limiting per IP at the gateway level
+- **Prometheus Metrics** — Thread-safe hit rate, L1/L2 hit counters, L1/L2 byte usage, latency histograms, evictions, and active connections per edge
+- **Rate Limiting & Upload Caps** — Per-IP Redis fixed-window rate limiting (`RATE_LIMIT_MAX`, `X-RateLimit-*` headers) at the gateway and configurable upload size limits (`MAX_UPLOAD_SIZE_MB`, `413` on overflow) at origin
 
 ---
 
@@ -391,7 +389,7 @@ mini-cdn/
 │       ├── index.ts          # Express entrypoint + graceful shutdown
 │       ├── router.ts         # GeoIP logic, edge selection
 │       ├── healthcheck.ts    # polls /health every 5s
-│       ├── ratelimiter.ts    # Redis sliding-window rate limiter
+│       ├── ratelimiter.ts    # Redis fixed-window rate limiter
 │       ├── tracing.ts        # X-Trace-ID & X-Gateway-Timing middleware
 │       ├── proxy.ts          # forwards requests, Range/304/416, trace headers
 │       └── config.ts
@@ -423,9 +421,10 @@ mini-cdn/
 │   ├── compression.go        # Dynamic Gzip compression
 │   ├── config.go
 │   ├── cache/
-│   │   ├── lru.go            # LRU core (HashMap + DLL), negative cache, variant purge
+│   │   ├── lru.go            # 16-shard L1 LRU core, L2 wiring, negative cache, variant purge
+│   │   ├── disk.go           # L2 disk spill/promotion cache (SHA-256 keys, atomic writes)
 │   │   ├── node.go           # Node struct + MD5 ETag
-│   │   └── lru_test.go
+│   │   └── lru_test.go       # Unit tests for L1 sharding, L2 spill/promotion, SWR, purges
 │   ├── imaging/
 │   │   ├── optimizer.go      # Bilinear resize & JPEG/PNG/GIF encoding
 │   │   └── optimizer_test.go
@@ -481,7 +480,25 @@ docker compose up -d
 | Origin | http://localhost:3000 |
 | MinIO Console | http://localhost:9001 |
 | Prometheus | http://localhost:9090 |
-| Dashboard | http://localhost:5173 |
+
+### Configuration (Environment Variables)
+
+| Service | Variable | Default | Description |
+|---|---|---|---|
+| Edge | `PORT` | `:8081` | HTTP listen address |
+| Edge | `ORIGIN_URL` | `http://localhost:3000` | Upstream origin base URL |
+| Edge | `REDIS_URL` | `localhost:6379` | Redis address for `cdn:invalidation` Pub/Sub |
+| Edge | `CACHE_SIZE_MB` | `500` | L1 in-memory LRU capacity (MB) |
+| Edge | `L2_CACHE_DIR` | `/tmp/mini-cdn-l2` | L2 disk cache directory (empty string disables L2) |
+| Edge | `L2_CACHE_SIZE_MB` | `2048` | L2 disk cache capacity in MB (`0` disables L2) |
+| Edge | `CACHE_TTL_SECONDS` | `300` | Fresh TTL before entering stale window |
+| Edge | `CACHE_STALE_SECONDS` | `60` | Stale-while-revalidate window duration |
+| Edge / Origin | `CDN_SIGNING_SECRET` | — | Shared HMAC-SHA256 secret for signed URLs |
+| Gateway | `PORT` | `8080` | Gateway HTTP port |
+| Gateway | `EDGE_IN` / `EDGE_GB` / `EDGE_US` | `http://edge-*:8081..8083` | Upstream edge URLs by region |
+| Gateway | `RATE_LIMIT_MAX` | `100` | Max requests per IP per 60s window |
+| Origin | `MAX_UPLOAD_SIZE_MB` | `50` | Max multipart upload size before `413` |
+| Origin | `TEST_MODE` | `false` | Enables `/_test/origin-fetches` instrumentation |
 
 ---
 
@@ -493,7 +510,11 @@ curl -X POST http://localhost:3000/upload \
   -F "file=@cat.png"
 
 # response
-{ "success": true, "key": "cat.png" }
+{
+  "message": "File uploaded and purge published",
+  "key": "cat.png",
+  "version": "1795153135085"
+}
 ```
 
 ### Fetch a file (via gateway)
@@ -562,11 +583,11 @@ curl -X POST "http://localhost:3000/admin/rollback/cat.png?v=1"
 ```bash
 # 1. First request — cache miss (fetches from origin)
 curl -v http://localhost:8080/file/cat.png
-# Header: X-Cache: MISS
+# Headers: X-Cache: MISS, X-Cache-Tier: ORIGIN
 
-# 2. Second request — cache hit (served from edge RAM in <1ms)
+# 2. Second request — cache hit (served from edge L1 RAM in <1ms; L2 disk hits show X-Cache-Tier: L2 and promote to L1)
 curl -v http://localhost:8080/file/cat.png
-# Header: X-Cache: HIT
+# Headers: X-Cache: HIT, X-Cache-Tier: L1
 
 # 3. Request after TTL expires (during stale window)
 curl -v http://localhost:8080/file/cat.png
@@ -577,15 +598,26 @@ curl -X POST http://localhost:3000/upload -F "file=@new_cat.png"
 # Redis Pub/Sub PURGE published → invalidated across all 3 edges in ~5ms
 ```
 
+### Delete a file or specific version
+```bash
+# Delete a specific version snapshot
+curl -X DELETE "http://localhost:3000/file/cat.png?v=1"
+
+# Delete asset + all version snapshots and broadcast DELETE invalidation to all edges
+curl -X DELETE "http://localhost:3000/file/cat.png"
+```
+
 ### View metrics
 ```bash
 curl http://localhost:8081/metrics
 
 # output
 cdn_cache_hits_total 42
+cdn_l2_cache_hits_total 4
 cdn_cache_misses_total 5
 cdn_cache_hit_rate 0.894
 cdn_cache_size_bytes 486539264
+cdn_l2_cache_size_bytes 104857600
 cdn_evictions_total 3
 ```
 
@@ -599,8 +631,8 @@ cd edge
 go test -race -v ./...
 ```
 Tests:
-- **`edge` (`server_test.go`, `range_test.go`)**: HTTP Range parsing (`206`/`416`), distributed trace forwarding (`X-Trace-ID`, `X-Edge-Timing`, `X-Origin-Timing`), edge image optimization caching, 404 negative caching, and concurrent stale revalidation deduplication.
-- **`cache`**: LRU order, capacity evictions & callbacks, TTL expirations, prefix/variant purging with version isolation, negative cache entries, and `stale-while-revalidate` state transitions (`StateFresh` $\to$ `StateStale` $\to$ `StateMiss`).
+- **`edge` (`server_test.go`, `range_test.go`)**: HTTP Range parsing (`206`/`416`), distributed trace forwarding (`X-Trace-ID`, `X-Edge-Timing`, `X-Origin-Timing`), edge image optimization caching, 404 negative caching, concurrent stale revalidation deduplication, and tiered L1/L2 cache promotion (`X-Cache-Tier`).
+- **`cache` (`lru_test.go`)**: 16-shard routing & co-location, LRU order, capacity evictions & callbacks, L2 disk spill & promotion (including oversized-for-L1 items), TTL expirations, prefix/variant purging with version isolation, negative cache entries, and `stale-while-revalidate` state transitions (`StateFresh` $\to$ `StateStale` $\to$ `StateMiss`).
 - **`imaging`**: Query param parsing, MIME type detection, deterministic variant cache keys, bilinear image resizing, and JPEG/WebP-fallback format encoding.
 - **`origin`**: Circuit breaker state machine (Closed $\to$ Open $\to$ HalfOpen), failure threshold trips, and origin HTTP fetcher with versioning.
 

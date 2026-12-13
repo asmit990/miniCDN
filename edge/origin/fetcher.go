@@ -26,7 +26,7 @@ func Fetch(originURL string, key string, version string) ([]byte, error) {
 	return data, err
 }
 
-func FetchWithTrace(originURL string, key string, version string, traceID string) ([]byte, string, error) {
+func FetchWithTrace(originURL string, key string, version string, traceId string) ([]byte, string, error) {
 	fetchKey := key
 	if version != "" {
 		fetchKey = fmt.Sprintf("%s?v=%s", key, version)
@@ -47,8 +47,8 @@ func FetchWithTrace(originURL string, key string, version string, traceID string
 			if err != nil {
 				return err
 			}
-			if traceID != "" {
-				req.Header.Set("X-Trace-ID", traceID)
+			if traceId != "" {
+				req.Header.Set("X-Trace-ID", traceId)
 			}
 
 			resp, err := httpClient.Do(req)

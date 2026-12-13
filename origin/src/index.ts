@@ -42,7 +42,6 @@ app.get("/health", (req, res) => {
   res.send("ok")
 })
 
-// Test instrumentation is opt-in so it is never exposed in a normal deployment.
 if (process.env.TEST_MODE === "true") {
   app.get("/_test/origin-fetches", (req, res) => {
     res.json({ count: getOriginFetchCount() })
@@ -73,7 +72,7 @@ async function start() {
       process.exit(0)
     })
 
-    // Force close after 10 seconds if active requests hang
+
     setTimeout(() => {
       console.error("Origin shutdown timed out after 10s, forcing exit")
       process.exit(1)

@@ -60,7 +60,7 @@ func DefaultConfig() Config {
 		l2Dir = "/tmp/mini-cdn-l2"
 	}
 
-	l2SizeMB := int64(2048) // 2 GiB default L2 SSD tier
+	l2SizeMB := int64(2048) 
 	if v := os.Getenv("L2_CACHE_SIZE_MB"); v != "" {
 		if s, err := strconv.ParseInt(v, 10, 64); err == nil && s >= 0 {
 			l2SizeMB = s

@@ -174,12 +174,6 @@ func (s *Server) serveCachedItem(
 	setCacheHeaders(w, version, etag, state == cache.StateStale)
 	s.finalizeTraceHeaders(w, span, start, status, "")
 
-	// 304 Not Modified — client already has this version
-	if etag != "" && r.Header.Get("If-None-Match") == etag {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-
 	contentType := http.DetectContentType(data)
 	writeRangeOrFull(w, r, data, contentType, acceptsGzip)
 }
@@ -260,7 +254,6 @@ func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
 				_, optETag, _ := s.cache.Get(variantKey)
 				metrics.RecordMiss()
 				s.updateCacheMetrics()
-				w.Header().Set("X-Cache", "MISS")
 				w.Header().Set("X-Cache-Tier", string(rawTier))
 				w.Header().Set("X-Image-Optimized", "true")
 				setCacheHeaders(w, version, optETag, false)
