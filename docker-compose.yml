@@ -67,6 +67,23 @@ services:
   # EDGE NODES (Go)
   # ─────────────────────────────
 
+  edge-shield:
+    build: ./edge
+    container_name: edge-shield
+    ports:
+      - "8084:8084"
+    environment:
+      PORT: ":8084"
+      ORIGIN_URL: http://origin:3000
+      REDIS_URL: redis:6379
+      CACHE_STALE_IF_ERROR_SECONDS: "86400"
+      CDN_SIGNING_SECRET: supersecretkey123
+    depends_on:
+      - origin
+      - redis
+    networks:
+      - cdn-network
+
   edge-mumbai:
     build: ./edge
     container_name: edge-mumbai
@@ -75,11 +92,14 @@ services:
     environment:
       PORT: ":8081"
       ORIGIN_URL: http://origin:3000
+      SHIELD_URL: http://edge-shield:8084
       REDIS_URL: redis:6379
+      CACHE_STALE_IF_ERROR_SECONDS: "86400"
       CDN_SIGNING_SECRET: supersecretkey123
     depends_on:
       - origin
       - redis
+      - edge-shield
     networks:
       - cdn-network
 
@@ -91,11 +111,14 @@ services:
     environment:
       PORT: ":8082"
       ORIGIN_URL: http://origin:3000
+      SHIELD_URL: http://edge-shield:8084
       REDIS_URL: redis:6379
+      CACHE_STALE_IF_ERROR_SECONDS: "86400"
       CDN_SIGNING_SECRET: supersecretkey123
     depends_on:
       - origin
       - redis
+      - edge-shield
     networks:
       - cdn-network
 
@@ -107,11 +130,14 @@ services:
     environment:
       PORT: ":8083"
       ORIGIN_URL: http://origin:3000
+      SHIELD_URL: http://edge-shield:8084
       REDIS_URL: redis:6379
+      CACHE_STALE_IF_ERROR_SECONDS: "86400"
       CDN_SIGNING_SECRET: supersecretkey123
     depends_on:
       - origin
       - redis
+      - edge-shield
     networks:
       - cdn-network
 

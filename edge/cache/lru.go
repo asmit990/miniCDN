@@ -50,10 +50,11 @@ type lruShard struct {
 	notFound      map[string]time.Time
 	head          *Node
 	tail          *Node
-	mu            sync.Mutex
-	ttl           time.Duration
-	staleDuration time.Duration
-	onEvict       func()
+	mu                   sync.Mutex
+	ttl                  time.Duration
+	staleDuration        time.Duration
+	staleIfErrorDuration time.Duration
+	onEvict              func()
 }
 
 // NewCache creates a Cache. For production capacities (>= 64 KiB) it automatically
@@ -113,6 +114,27 @@ func newLRUShard(capacity int64, ttl, stale time.Duration) *lruShard {
 // SetL2 attaches an L2 DiskCache tier for cold spill on L1 eviction and automatic promotion on L2 hit.
 func (c *Cache) SetL2(d *DiskCache) {
 	c.l2 = d
+	if d != nil && len(c.shards) > 0 {
+		c.shards[0].mu.Lock()
+		sie := c.shards[0].staleIfErrorDuration
+		c.shards[0].mu.Unlock()
+		if sie > 0 {
+			d.SetStaleIfError(sie)
+		}
+	}
+}
+
+// SetStaleIfError configures how long expired entries remain eligible for RFC 5861
+// stale-if-error fallback when origin is unavailable.
+func (c *Cache) SetStaleIfError(d time.Duration) {
+	for _, s := range c.shards {
+		s.mu.Lock()
+		s.staleIfErrorDuration = d
+		s.mu.Unlock()
+	}
+	if c.l2 != nil {
+		c.l2.SetStaleIfError(d)
+	}
 }
 
 // L2 returns the attached L2 DiskCache, or nil if L2 tiering is disabled.
@@ -415,11 +437,47 @@ func (c *Cache) getL1(key string) ([]byte, string, ItemState) {
 		return node.value, node.etag, StateStale
 	}
 
+	if s.staleIfErrorDuration > 0 && age <= s.ttl+s.staleDuration+s.staleIfErrorDuration {
+		// Retain in cache for stale-if-error fallback if origin fails, while treating as miss normally.
+		return nil, "", StateMiss
+	}
+
 	s.removeNode(node)
 	delete(s.items, key)
 	s.untrackVariant(key)
 	s.used -= node.size
 	return nil, "", StateMiss
+}
+
+// GetStaleIfError retrieves an expired entry from L1 or L2 when within the
+// stale-if-error retention window, used as a fallback when upstream origin fails.
+func (c *Cache) GetStaleIfError(key string) ([]byte, string, CacheTier, bool) {
+	s := c.shardFor(key)
+	s.mu.Lock()
+	if node, ok := s.items[key]; ok {
+		age := time.Since(node.createdAt)
+		if s.staleIfErrorDuration > 0 && age <= s.ttl+s.staleDuration+s.staleIfErrorDuration {
+			s.moveToFront(node)
+			val, etag := node.value, node.etag
+			s.mu.Unlock()
+			return val, etag, TierL1, true
+		}
+		if age > s.ttl+s.staleDuration+s.staleIfErrorDuration {
+			s.removeNode(node)
+			delete(s.items, key)
+			s.untrackVariant(key)
+			s.used -= node.size
+		}
+	}
+	s.mu.Unlock()
+
+	if c.l2 != nil {
+		if data, etag, _, ok := c.l2.GetExpired(key); ok {
+			return data, etag, TierL2, true
+		}
+	}
+
+	return nil, "", TierNone, false
 }
 
 // GetWithTier checks L1 RAM first, then L2 Disk (promoting L2 hits back into L1 RAM).

@@ -315,4 +315,49 @@ func TestTieredL1L2Cache_SpillPromoteAndInvalidation(t *testing.T) {
 	}
 }
 
+func TestStaleIfError_L1AndL2(t *testing.T) {
+	l2, err := NewDiskCache(t.TempDir(), 1024, 30*time.Millisecond, 30*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewDiskCache failed: %v", err)
+	}
+
+	// L1 capacity = 10 bytes so "cold" spills to L2 when "hot" is inserted
+	c := NewCache(10, 30*time.Millisecond, 30*time.Millisecond)
+	c.SetL2(l2)
+	c.SetStaleIfError(150 * time.Millisecond)
+
+	c.Set("cold", []byte("123456"))
+	c.Set("hot", []byte("abcdef")) // evicts "cold" into L2
+
+	// Wait past TTL + StaleDuration (60ms), still inside StaleIfError window (210ms)
+	time.Sleep(80 * time.Millisecond)
+
+	// Normal lookups must treat expired items as StateMiss so edge tries upstream
+	if _, _, st, _ := c.GetWithTier("hot"); st != StateMiss {
+		t.Fatalf("expected StateMiss from L1 past SWR window, got %v", st)
+	}
+	if _, _, st, _ := c.GetWithTier("cold"); st != StateMiss {
+		t.Fatalf("expected StateMiss from L2 past SWR window, got %v", st)
+	}
+
+	// Fallback lookups must still retrieve expired items from both L1 and L2
+	valHot, _, tierHot, okHot := c.GetStaleIfError("hot")
+	if !okHot || tierHot != TierL1 || string(valHot) != "abcdef" {
+		t.Fatalf("expected L1 stale-if-error hit 'abcdef', got ok=%v tier=%q val=%q", okHot, tierHot, string(valHot))
+	}
+	valCold, _, tierCold, okCold := c.GetStaleIfError("cold")
+	if !okCold || tierCold != TierL2 || string(valCold) != "123456" {
+		t.Fatalf("expected L2 stale-if-error hit '123456', got ok=%v tier=%q val=%q", okCold, tierCold, string(valCold))
+	}
+
+	// After TTL + Stale + StaleIfError (210ms total), items must expire completely
+	time.Sleep(150 * time.Millisecond)
+	if _, _, _, ok := c.GetStaleIfError("hot"); ok {
+		t.Fatal("expected L1 item to expire after stale-if-error window")
+	}
+	if _, _, _, ok := c.GetStaleIfError("cold"); ok {
+		t.Fatal("expected L2 item to expire after stale-if-error window")
+	}
+}
+
 

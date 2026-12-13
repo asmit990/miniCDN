@@ -21,16 +21,27 @@ type diskEntry struct {
 }
 
 type DiskCache struct {
-	dir           string
-	maxBytes      int64
-	used          int64
-	ttl           time.Duration
-	staleDuration time.Duration
-	entries       map[string]*diskEntry
-	variants      map[string]map[string]struct{}
-	head          *diskEntry
-	tail          *diskEntry
-	mu            sync.Mutex
+	dir                  string
+	maxBytes             int64
+	used                 int64
+	ttl                  time.Duration
+	staleDuration        time.Duration
+	staleIfErrorDuration time.Duration
+	entries              map[string]*diskEntry
+	variants             map[string]map[string]struct{}
+	head                 *diskEntry
+	tail                 *diskEntry
+	mu                   sync.Mutex
+}
+
+// SetStaleIfError configures how long expired entries remain eligible for stale-if-error fallback.
+func (d *DiskCache) SetStaleIfError(dur time.Duration) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.staleIfErrorDuration = dur
+	d.mu.Unlock()
 }
 
 func NewDiskCache(dir string, maxBytes int64, ttl, staleDuration time.Duration) (*DiskCache, error) {
@@ -127,7 +138,11 @@ func (d *DiskCache) Put(key string, value []byte, etag string, createdAt time.Ti
 		return
 	}
 
-	if time.Since(createdAt) > d.ttl+d.staleDuration {
+	d.mu.Lock()
+	maxAge := d.ttl + d.staleDuration + d.staleIfErrorDuration
+	d.mu.Unlock()
+
+	if time.Since(createdAt) > maxAge {
 		return
 	}
 
@@ -170,23 +185,29 @@ func (d *DiskCache) Put(key string, value []byte, etag string, createdAt time.Ti
 	}
 }
 
-func (d *DiskCache) Get(key string) ([]byte, string, time.Time, ItemState) {
+func (d *DiskCache) readEntry(key string, allowExpired bool) ([]byte, string, time.Time, ItemState, bool) {
 	if d == nil {
-		return nil, "", time.Time{}, StateMiss
+		return nil, "", time.Time{}, StateMiss, false
 	}
 
 	d.mu.Lock()
 	e, ok := d.entries[key]
 	if !ok {
 		d.mu.Unlock()
-		return nil, "", time.Time{}, StateMiss
+		return nil, "", time.Time{}, StateMiss, false
 	}
 
 	age := time.Since(e.createdAt)
-	if age > d.ttl+d.staleDuration {
+	maxRetention := d.ttl + d.staleDuration + d.staleIfErrorDuration
+	if age > maxRetention {
 		d.removeEntry(e)
 		d.mu.Unlock()
-		return nil, "", time.Time{}, StateMiss
+		return nil, "", time.Time{}, StateMiss, false
+	}
+
+	if !allowExpired && age > d.ttl+d.staleDuration {
+		d.mu.Unlock()
+		return nil, "", time.Time{}, StateMiss, false
 	}
 
 	filePath := e.filePath
@@ -202,10 +223,25 @@ func (d *DiskCache) Get(key string) ([]byte, string, time.Time, ItemState) {
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		d.Delete(key)
-		return nil, "", time.Time{}, StateMiss
+		return nil, "", time.Time{}, StateMiss, false
 	}
 
+	return data, etag, createdAt, state, true
+}
+
+func (d *DiskCache) Get(key string) ([]byte, string, time.Time, ItemState) {
+	data, etag, createdAt, state, ok := d.readEntry(key, false)
+	if !ok {
+		return nil, "", time.Time{}, StateMiss
+	}
 	return data, etag, createdAt, state
+}
+
+// GetExpired returns a cached entry even if past TTL+StaleDuration, as long as it
+// remains within the stale-if-error retention window.
+func (d *DiskCache) GetExpired(key string) ([]byte, string, time.Time, bool) {
+	data, etag, createdAt, _, ok := d.readEntry(key, true)
+	return data, etag, createdAt, ok
 }
 
 func (d *DiskCache) DeleteKey(key string) {

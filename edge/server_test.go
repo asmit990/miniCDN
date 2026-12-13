@@ -253,3 +253,100 @@ func TestHandleGetFile_TieredL1L2Cache(t *testing.T) {
 		t.Fatalf("expected 2 total origin calls, got %d", originCalls.Load())
 	}
 }
+
+func TestHandleGetFile_StaleIfError(t *testing.T) {
+	var failOrigin atomic.Bool
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failOrigin.Load() {
+			http.Error(w, "origin down", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte("cached-before-outage"))
+	}))
+	defer originSrv.Close()
+
+	srv := newTestServer(originSrv.URL, 25*time.Millisecond, 25*time.Millisecond)
+	srv.cache.SetStaleIfError(500 * time.Millisecond)
+
+	// 1. Prime cache
+	rec1 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/file/outage-asset.txt", nil))
+	if rec1.Code != http.StatusOK || rec1.Header().Get("X-Cache") != "MISS" {
+		t.Fatalf("expected initial 200 MISS, got %d %q", rec1.Code, rec1.Header().Get("X-Cache"))
+	}
+
+	// 2. Expire past TTL + Stale, and simulate Origin outage
+	time.Sleep(70 * time.Millisecond)
+	failOrigin.Store(true)
+
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/file/outage-asset.txt", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 via stale-if-error, got %d", rec2.Code)
+	}
+	if rec2.Header().Get("X-Cache") != "STALE-IF-ERROR" {
+		t.Fatalf("expected X-Cache=STALE-IF-ERROR, got %q", rec2.Header().Get("X-Cache"))
+	}
+	if rec2.Header().Get("Warning") == "" {
+		t.Fatal("expected Warning header on stale-if-error response")
+	}
+	if rec2.Body.String() != "cached-before-outage" {
+		t.Fatalf("unexpected body: %q", rec2.Body.String())
+	}
+}
+
+func TestHandleGetFile_OriginShield(t *testing.T) {
+	var originCalls atomic.Int32
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originCalls.Add(1)
+		_, _ = w.Write([]byte("shielded-payload"))
+	}))
+	defer originSrv.Close()
+
+	// Start a Shield edge node backed by Origin
+	shieldEdge := newTestServer(originSrv.URL, 5*time.Second, 5*time.Second)
+	shieldHTTP := httptest.NewServer(shieldEdge.Handler())
+	defer shieldHTTP.Close()
+
+	// Two regional edges pointing to the same Shield
+	mumbai := newTestServer(originSrv.URL, 5*time.Second, 5*time.Second)
+	mumbai.config.ShieldURL = shieldHTTP.URL
+
+	nyc := newTestServer(originSrv.URL, 5*time.Second, 5*time.Second)
+	nyc.config.ShieldURL = shieldHTTP.URL
+
+	// 1. Mumbai misses locally -> fetches through Shield -> hits Origin once
+	rec1 := httptest.NewRecorder()
+	mumbai.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/file/shared.bin", nil))
+	if rec1.Code != http.StatusOK || rec1.Body.String() != "shielded-payload" {
+		t.Fatalf("expected 200 shielded-payload from mumbai, got %d %q", rec1.Code, rec1.Body.String())
+	}
+	if rec1.Header().Get("X-Origin-Source") != "SHIELD" {
+		t.Fatalf("expected X-Origin-Source=SHIELD, got %q", rec1.Header().Get("X-Origin-Source"))
+	}
+
+	// 2. NYC misses locally -> hits warm Shield -> 0 extra Origin calls!
+	rec2 := httptest.NewRecorder()
+	nyc.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/file/shared.bin", nil))
+	if rec2.Code != http.StatusOK || rec2.Body.String() != "shielded-payload" {
+		t.Fatalf("expected 200 shielded-payload from nyc, got %d %q", rec2.Code, rec2.Body.String())
+	}
+	if originCalls.Load() != 1 {
+		t.Fatalf("expected Origin Shield to coalesce PoP misses to 1 origin call, got %d", originCalls.Load())
+	}
+
+	// 3. Shield fallback when Shield is down -> falls back directly to Origin
+	brokenShield := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "shield unavailable", http.StatusBadGateway)
+	}))
+	defer brokenShield.Close()
+
+	london := newTestServer(originSrv.URL, 5*time.Second, 5*time.Second)
+	london.config.ShieldURL = brokenShield.URL
+
+	rec3 := httptest.NewRecorder()
+	london.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/file/fallback.bin", nil))
+	if rec3.Code != http.StatusOK || rec3.Header().Get("X-Origin-Source") != "ORIGIN" {
+		t.Fatalf("expected direct ORIGIN fallback on shield error, got %d source=%q", rec3.Code, rec3.Header().Get("X-Origin-Source"))
+	}
+}

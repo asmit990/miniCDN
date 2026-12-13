@@ -18,6 +18,16 @@ var (
 		Help: "Total L2 disk cache hits",
 	})
 
+	StaleIfErrorHits = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "cdn_stale_if_error_total",
+		Help: "Total responses served stale due to upstream origin errors",
+	})
+
+	ShieldFetches = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "cdn_shield_fetches_total",
+		Help: "Total upstream fetches served via Origin Shield",
+	})
+
 	CacheMisses = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "cdn_cache_misses_total",
 		Help: "Total cache misses",
@@ -82,6 +92,14 @@ func RecordEviction() {
 
 func RecordL2Hit() {
 	L2CacheHits.Inc()
+}
+
+func RecordStaleIfError() {
+	StaleIfErrorHits.Inc()
+}
+
+func RecordShieldFetch() {
+	ShieldFetches.Inc()
 }
 
 func updateRate() {

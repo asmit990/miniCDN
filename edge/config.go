@@ -7,15 +7,17 @@ import (
 )
 
 type Config struct {
-	Port          string
-	CacheSize     int64
-	L2CacheDir    string
-	L2CacheSize   int64
-	OriginURL     string
-	RedisURL      string
-	CacheTTL      time.Duration
-	StaleDuration time.Duration
-	SigningSecret string
+	Port                 string
+	CacheSize            int64
+	L2CacheDir           string
+	L2CacheSize          int64
+	OriginURL            string
+	ShieldURL            string
+	RedisURL             string
+	CacheTTL             time.Duration
+	StaleDuration        time.Duration
+	StaleIfErrorDuration time.Duration
+	SigningSecret        string
 }
 
 func DefaultConfig() Config {
@@ -43,10 +45,19 @@ func DefaultConfig() Config {
 
 	staleSeconds := 60 // 1 minute default
 	if v := os.Getenv("CACHE_STALE_SECONDS"); v != "" {
-		if s, err := strconv.Atoi(v); err == nil && s > 0 {
+		if s, err := strconv.Atoi(v); err == nil && s >= 0 {
 			staleSeconds = s
 		}
 	}
+
+	staleIfErrorSeconds := 86400 // 24 hours default for RFC 5861 stale-if-error
+	if v := os.Getenv("CACHE_STALE_IF_ERROR_SECONDS"); v != "" {
+		if s, err := strconv.Atoi(v); err == nil && s >= 0 {
+			staleIfErrorSeconds = s
+		}
+	}
+
+	shieldURL := os.Getenv("SHIELD_URL")
 
 	cacheSizeMB := int64(500)
 	if v := os.Getenv("CACHE_SIZE_MB"); v != "" {
@@ -70,14 +81,16 @@ func DefaultConfig() Config {
 	signingSecret := os.Getenv("CDN_SIGNING_SECRET")
 
 	return Config{
-		Port:          port,
-		CacheSize:     cacheSizeMB * 1024 * 1024,
-		L2CacheDir:    l2Dir,
-		L2CacheSize:   l2SizeMB * 1024 * 1024,
-		OriginURL:     originURL,
-		RedisURL:      redisURL,
-		CacheTTL:      time.Duration(ttlSeconds) * time.Second,
-		StaleDuration: time.Duration(staleSeconds) * time.Second,
-		SigningSecret: signingSecret,
+		Port:                 port,
+		CacheSize:            cacheSizeMB * 1024 * 1024,
+		L2CacheDir:           l2Dir,
+		L2CacheSize:          l2SizeMB * 1024 * 1024,
+		OriginURL:            originURL,
+		ShieldURL:            shieldURL,
+		RedisURL:             redisURL,
+		CacheTTL:             time.Duration(ttlSeconds) * time.Second,
+		StaleDuration:        time.Duration(staleSeconds) * time.Second,
+		StaleIfErrorDuration: time.Duration(staleIfErrorSeconds) * time.Second,
+		SigningSecret:        signingSecret,
 	}
 }

@@ -13,3 +13,7 @@ scrape_configs:
   - job_name: "edge-nyc"
     static_configs:
       - targets: ["edge-nyc:8083"]
+
+  - job_name: "edge-shield"
+    static_configs:
+      - targets: ["edge-shield:8084"]

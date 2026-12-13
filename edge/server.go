@@ -31,6 +31,7 @@ type Server struct {
 
 func NewServer(cfg Config) *Server {
 	c := cache.NewCache(cfg.CacheSize, cfg.CacheTTL, cfg.StaleDuration)
+	c.SetStaleIfError(cfg.StaleIfErrorDuration)
 	c.SetOnEvict(metrics.RecordEviction)
 
 	if cfg.L2CacheDir != "" && cfg.L2CacheSize > 0 {
@@ -98,7 +99,24 @@ func (s *Server) finalizeTraceHeaders(w http.ResponseWriter, span *tracing.Span,
 	}
 }
 
-func (s *Server) revalidateAsync(rawKey, version, cacheKey, variantKey string, imgParams *imaging.Params, traceID string) {
+func (s *Server) fetchUpstream(rawKey, version, traceID string, allowShield bool) ([]byte, string, string, error) {
+	if allowShield && s.config.ShieldURL != "" {
+		data, originTiming, err := origin.FetchFromShield(s.config.ShieldURL, rawKey, version, traceID)
+		if err == nil {
+			metrics.RecordShieldFetch()
+			return data, originTiming, "SHIELD", nil
+		}
+		if errors.Is(err, origin.ErrNotFound) {
+			return nil, originTiming, "SHIELD", err
+		}
+		log.Printf("SHIELD %s failed for %s (%v), falling back to origin", s.config.ShieldURL, rawKey, err)
+	}
+
+	data, originTiming, err := origin.FetchWithTrace(s.config.OriginURL, rawKey, version, traceID)
+	return data, originTiming, "ORIGIN", err
+}
+
+func (s *Server) revalidateAsync(rawKey, version, cacheKey, variantKey string, imgParams *imaging.Params, traceID string, allowShield bool) {
 	dedupKey := cacheKey
 	if variantKey != "" {
 		dedupKey = variantKey
@@ -109,7 +127,7 @@ func (s *Server) revalidateAsync(rawKey, version, cacheKey, variantKey string, i
 
 	go func() {
 		defer s.revalidating.Delete(dedupKey)
-		freshData, _, err := origin.FetchWithTrace(s.config.OriginURL, rawKey, version, traceID)
+		freshData, _, _, err := s.fetchUpstream(rawKey, version, traceID, allowShield)
 		if err != nil {
 			log.Printf("REVALIDATION failed for %s: %v", dedupKey, err)
 			return
@@ -121,7 +139,7 @@ func (s *Server) revalidateAsync(rawKey, version, cacheKey, variantKey string, i
 				s.cache.Set(variantKey, optData)
 			}
 		}
-		metrics.CacheSizeBytes.Set(float64(s.cache.Used()))
+		s.updateCacheMetrics()
 		log.Printf("REVALIDATED %s successfully in background", dedupKey)
 	}()
 }
@@ -147,17 +165,27 @@ func (s *Server) serveCachedItem(
 	traceID string,
 	acceptsGzip bool,
 	optimized bool,
+	allowShield bool,
 ) {
 	status := "HIT"
 	if state == cache.StateStale {
 		status = "STALE"
 		log.Printf("STALE %s [%s] | traceID=%s (triggering deduplicated background revalidation)", cacheKey, tier, traceID)
 		w.Header().Set("X-Cache", "STALE")
-		s.revalidateAsync(rawKey, version, cacheKey, variantKey, imgParams, traceID)
+		s.revalidateAsync(rawKey, version, cacheKey, variantKey, imgParams, traceID, allowShield)
 	} else {
 		log.Printf("HIT  %s [%s] | traceID=%s", cacheKey, tier, traceID)
 		w.Header().Set("X-Cache", "HIT")
 	}
+
+	if match := r.Header.Get("If-Not-Match"); match != "" {
+		if match == etag {
+			w.Header().Set("ETag", etag)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+
 	if tier != cache.TierNone {
 		w.Header().Set("X-Cache-Tier", string(tier))
 	}
@@ -175,6 +203,77 @@ func (s *Server) serveCachedItem(
 	s.finalizeTraceHeaders(w, span, start, status, "")
 
 	contentType := http.DetectContentType(data)
+	writeRangeOrFull(w, r, data, contentType, acceptsGzip)
+}
+
+func (s *Server) serveStaleIfError(
+	w http.ResponseWriter,
+	r *http.Request,
+	span *tracing.Span,
+	start time.Time,
+	version, cacheKey, variantKey string,
+	imgParams *imaging.Params,
+	traceID, originTiming string,
+	acceptsGzip bool,
+) bool {
+	if variantKey != "" {
+		if optData, optETag, optTier, ok := s.cache.GetStaleIfError(variantKey); ok {
+			s.writeStaleIfErrorResponse(w, r, span, start, optData, http.DetectContentType(optData), optETag, optTier, version, variantKey, traceID, originTiming, acceptsGzip, true)
+			return true
+		}
+	}
+
+	rawData, rawETag, rawTier, ok := s.cache.GetStaleIfError(cacheKey)
+	if !ok {
+		return false
+	}
+
+	serveData := rawData
+	serveETag := rawETag
+	contentType := http.DetectContentType(rawData)
+	optimized := false
+
+	if variantKey != "" && imgParams != nil && imaging.IsImage(contentType) {
+		if optData, optCT, err := imaging.Optimize(rawData, imgParams); err == nil {
+			serveData = optData
+			contentType = optCT
+			optimized = true
+		}
+	}
+
+	s.writeStaleIfErrorResponse(w, r, span, start, serveData, contentType, serveETag, rawTier, version, cacheKey, traceID, originTiming, acceptsGzip, optimized)
+	return true
+}
+
+func (s *Server) writeStaleIfErrorResponse(
+	w http.ResponseWriter,
+	r *http.Request,
+	span *tracing.Span,
+	start time.Time,
+	data []byte,
+	contentType, etag string,
+	tier cache.CacheTier,
+	version, key, traceID, originTiming string,
+	acceptsGzip, optimized bool,
+) {
+	log.Printf("STALE-IF-ERROR %s [%s] | traceID=%s (serving expired cache while upstream is down)", key, tier, traceID)
+	w.Header().Set("X-Cache", "STALE-IF-ERROR")
+	w.Header().Set("Warning", `110 - "Response is Stale"`)
+	if tier != cache.TierNone {
+		w.Header().Set("X-Cache-Tier", string(tier))
+	}
+	if tier == cache.TierL2 {
+		metrics.RecordL2Hit()
+	}
+	if optimized {
+		w.Header().Set("X-Image-Optimized", "true")
+	}
+
+	metrics.RecordStaleIfError()
+	s.updateCacheMetrics()
+	setCacheHeaders(w, version, etag, true)
+	s.finalizeTraceHeaders(w, span, start, "STALE-IF-ERROR", originTiming)
+
 	writeRangeOrFull(w, r, data, contentType, acceptsGzip)
 }
 
@@ -238,11 +337,12 @@ func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	acceptsGzip := strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
+	allowShield := r.Header.Get("X-Shield-Hop") == ""
 
 	if isOptimized {
 		if optData, optETag, optState, optTier := s.cache.GetWithTier(variantKey); optState != cache.StateMiss {
 			s.serveCachedItem(w, r, span, start, optData, optETag, optState, optTier,
-				rawKey, version, cacheKey, variantKey, imgParams, traceID, acceptsGzip, true)
+				rawKey, version, cacheKey, variantKey, imgParams, traceID, acceptsGzip, true, allowShield)
 			return
 		}
 	}
@@ -266,7 +366,7 @@ func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
 		}
 
 		s.serveCachedItem(w, r, span, start, rawData, rawETag, rawState, rawTier,
-			rawKey, version, cacheKey, "", nil, traceID, acceptsGzip, false)
+			rawKey, version, cacheKey, "", nil, traceID, acceptsGzip, false, allowShield)
 		return
 	}
 
@@ -283,10 +383,15 @@ func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
 	metrics.RecordMiss()
 
 	fetchStart := time.Now()
-	data, originTiming, err := origin.FetchWithTrace(s.config.OriginURL, rawKey, version, traceID)
+	data, originTiming, upstreamSource, err := s.fetchUpstream(rawKey, version, traceID, allowShield)
 	metrics.OriginFetchDuration.Observe(time.Since(fetchStart).Seconds())
 
 	if err != nil {
+		if !errors.Is(err, origin.ErrNotFound) {
+			if s.serveStaleIfError(w, r, span, start, version, cacheKey, variantKey, imgParams, traceID, originTiming, acceptsGzip) {
+				return
+			}
+		}
 		s.finalizeTraceHeaders(w, span, start, "ERROR", originTiming)
 		if errors.Is(err, origin.ErrNotFound) {
 			s.cache.SetNotFound(cacheKey, negativeCacheTTL)
@@ -324,6 +429,7 @@ func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("X-Cache", "MISS")
 	w.Header().Set("X-Cache-Tier", "ORIGIN")
+	w.Header().Set("X-Origin-Source", upstreamSource)
 	setCacheHeaders(w, version, etag, false)
 	s.finalizeTraceHeaders(w, span, start, "MISS", originTiming)
 

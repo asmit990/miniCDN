@@ -57,3 +57,27 @@ func TestFetch_NotFound(t *testing.T) {
 		t.Fatal("expected error for nonexistent file, got nil")
 	}
 }
+
+func TestFetchFromShield_SetsLoopGuardHeader(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/file/shielded.txt" {
+			t.Fatalf("unexpected shield path: %s", r.URL.Path)
+		}
+		if r.Header.Get("X-Shield-Hop") != "1" {
+			t.Fatalf("expected X-Shield-Hop=1, got %q", r.Header.Get("X-Shield-Hop"))
+		}
+		if r.Header.Get("X-Trace-ID") != "trace-shield" {
+			t.Fatalf("expected X-Trace-ID=trace-shield, got %q", r.Header.Get("X-Trace-ID"))
+		}
+		_, _ = w.Write([]byte("from-shield"))
+	}))
+	defer ts.Close()
+
+	data, _, err := FetchFromShield(ts.URL, "shielded.txt", "", "trace-shield")
+	if err != nil {
+		t.Fatalf("expected shield fetch success, got %v", err)
+	}
+	if string(data) != "from-shield" {
+		t.Fatalf("expected 'from-shield', got %q", string(data))
+	}
+}

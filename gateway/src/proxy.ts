@@ -90,7 +90,9 @@ const PASSTHROUGH_HEADERS: Array<[string, string]> = [
   ["x-signed-expires", "X-Signed-Expires"],
   ["x-edge-timing", "X-Edge-Timing"],
   ["x-origin-timing", "X-Origin-Timing"],
+  ["x-origin-source", "X-Origin-Source"],
   ["x-edge-status", "X-Edge-Status"],
+  ["warning", "Warning"],
 ]
 
 export async function proxyRequest(req: Request, res: Response) {
