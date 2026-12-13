@@ -85,3 +85,8 @@ export async function listObjects(): Promise<string[]> {
     })
   })
 }
+
+
+export const checkBucket = async () => {
+  return client.bucketExists(BUCKET)
+}

@@ -25,3 +25,12 @@ export async function publishPurge(key: string, action: string = "PURGE") {
 }
 
 
+
+export const pingPublisher = async () => {
+    return redis.ping()
+}
+
+
+export const closePublisher = async () => {
+    await redis.quit();
+}

@@ -45,3 +45,8 @@ export async function deleteVersions(key: string): Promise<number> {
 export async function removeVersion(key: string, timestamp: string): Promise<number> {
     return await redis.lrem(`versions:${key}`, 0, timestamp)
 }
+
+
+export const closeVersions = async () => {
+    await redis.quit();
+};

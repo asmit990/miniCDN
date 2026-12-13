@@ -7,15 +7,20 @@ import fetchRouter from "./routes/fetch"
 import deleteRouter from "./routes/delete"
 import adminRouter from "./routes/admin"
 import signRouter from "./routes/sign"
+import { closePublisher } from "./invalidation/publisher";
+import { closeVersions } from "./versioning/versions";
 import {
   getOriginFetchCount,
   resetOriginFetchCount,
 } from "./testing/originFetchCounter"
 
+import { pingPublisher } from "./invalidation/publisher"
+import { checkBucket } from "./storage/minio"
 const app = express()
 let isShuttingDown = false
 
-// Drain middleware — reject incoming requests when server is draining
+
+
 app.use((req: Request, res: Response, next: NextFunction) => {
   if (isShuttingDown) {
     res.setHeader("Connection", "close")
@@ -34,27 +39,48 @@ app.use(deleteRouter)
 app.use(adminRouter)
 app.use(signRouter)
 
-app.get("/health", (req, res) => {
+app.get("/health", async (req, res) => {
   if (isShuttingDown) {
     res.status(503).send("origin shutting down")
     return
   }
-  res.send("ok")
+
+  try {
+
+    const redisStatus = await pingPublisher()
+
+    if (redisStatus !== "PONG") {
+      throw new Error("Redis is unavailable")
+    }
+
+    const bucketExists = await checkBucket()
+
+    if (!bucketExists) {
+      throw new Error("MinIO bucket does not exist")
+    }
+
+    return res.status(200).json({
+      status: "ready",
+      redis: "connected",
+      minio: "connected",
+    })
+  } catch (error) {
+    console.error("Origin readiness check failed:", error)
+
+    return res.status(503).json({
+      status: "not_ready",
+      message: "Redis or MinIO is unavailable",
+    })
+  }
+
 })
 
-if (process.env.TEST_MODE === "true") {
-  app.get("/_test/origin-fetches", (req, res) => {
-    res.json({ count: getOriginFetchCount() })
-  })
 
-  app.post("/_test/origin-fetches/reset", (req, res) => {
-    resetOriginFetchCount()
-    res.sendStatus(204)
-  })
-}
+
 
 async function start() {
   await initBucket()
+
   const server = app.listen(config.port, () => {
     console.log(`Origin server running on port ${config.port}`)
   })
@@ -63,20 +89,20 @@ async function start() {
     console.log(`Received ${signal}. Initiating graceful shutdown for origin...`)
     isShuttingDown = true
 
-    server.close((err) => {
-      if (err) {
-        console.error("Error during origin shutdown:", err)
+    server.close(async () => {
+      try {
+        await Promise.all([
+          closePublisher(),
+          closeVersions(),
+        ])
+
+        console.log("Redis connections closed successfully.")
+        process.exit(0)
+      } catch (error) {
+        console.error("Error closing Redis connections:", error)
         process.exit(1)
       }
-      console.log("Origin server shut down gracefully")
-      process.exit(0)
     })
-
-
-    setTimeout(() => {
-      console.error("Origin shutdown timed out after 10s, forcing exit")
-      process.exit(1)
-    }, 10000).unref()
   }
 
   process.on("SIGTERM", () => gracefulShutdown("SIGTERM"))
